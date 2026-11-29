@@ -1,6 +1,6 @@
 {
   "name": "@taktekhq/workspaces",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Self-hosted, agent-agnostic MCP workspace gateway on Cloudflare Workers (connect once, use from any AI or IDE).",
   "license": "MIT",
   "type": "module",

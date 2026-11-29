@@ -425,6 +425,17 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
     }
   }
 
+  const WELL_KNOWN_CIMD: Record<string, { name: string; redirect_uris: string[] }> = {
+    "https://claude.ai/oauth/mcp-oauth-client-metadata": {
+      name: "Claude",
+      redirect_uris: ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"],
+    },
+    "https://claude.com/oauth/mcp-oauth-client-metadata": {
+      name: "Claude",
+      redirect_uris: ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"],
+    },
+  };
+
   async function resolveClient(env: WorkspaceEnv, clientId: string): Promise<{ name: string; redirect_uris: string[] } | null> {
     const stateless = await verifyStatelessClientId(clientId, getSigningSecret(env));
     if (stateless) return { name: stateless.n.slice(0, 80), redirect_uris: stateless.r };
@@ -436,21 +447,32 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
           signal: AbortSignal.timeout(3000),
           headers: { Accept: "application/json", "User-Agent": `${serverName}/${serverVersion}` },
         });
-        if (!r.ok) return null;
-        const rawText = await r.text();
-        if (rawText.length > 16384) return null;
-        const doc = JSON.parse(rawText) as { client_id?: string; client_name?: string; redirect_uris?: unknown };
-        if (doc.client_id !== clientId || !Array.isArray(doc.redirect_uris)) return null;
-        const uris = doc.redirect_uris
-          .filter((x): x is string => typeof x === "string" && isAllowedRedirectUri(x, env.OAUTH_ALLOWED_REDIRECT_HOSTS))
-          .slice(0, 10);
-        if (uris.length === 0) return null;
-        return {
-          name: (typeof doc.client_name === "string" ? doc.client_name : u.hostname).slice(0, 80),
-          redirect_uris: uris,
-        };
-      } catch {
-        return null;
+        if (r.ok) {
+          const rawText = await r.text();
+          if (rawText.length <= 16384) {
+            const doc = JSON.parse(rawText) as { client_id?: string; client_name?: string; redirect_uris?: unknown };
+            if (doc.client_id === clientId && Array.isArray(doc.redirect_uris)) {
+              const uris = doc.redirect_uris
+                .filter((x): x is string => typeof x === "string" && isAllowedRedirectUri(x, env.OAUTH_ALLOWED_REDIRECT_HOSTS))
+                .slice(0, 10);
+              if (uris.length > 0) {
+                return {
+                  name: (typeof doc.client_name === "string" ? doc.client_name : u.hostname).slice(0, 80),
+                  redirect_uris: uris,
+                };
+              }
+            }
+          }
+        } else {
+          console.warn("CIMD fetch non-OK", r.status, clientId);
+        }
+      } catch (err) {
+        console.warn("CIMD fetch error", clientId, err instanceof Error ? err.message : String(err));
+      }
+      const known = WELL_KNOWN_CIMD[clientId];
+      if (known) {
+        const uris = known.redirect_uris.filter((x) => isAllowedRedirectUri(x, env.OAUTH_ALLOWED_REDIRECT_HOSTS));
+        if (uris.length > 0) return { name: known.name, redirect_uris: uris };
       }
     }
     return null;
@@ -586,7 +608,7 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
           const state = url.searchParams.get("state") || "";
           const codeChallenge = url.searchParams.get("code_challenge") || "";
           const method = url.searchParams.get("code_challenge_method") || "S256";
-          const resource = url.searchParams.get("resource") || `${issuer}/mcp`;
+          const resource = (url.searchParams.get("resource") || `${issuer}/mcp`).replace(/\/+$/, "");
           const scope = url.searchParams.get("scope") || "workspace";
           if (
             responseType !== "code" ||
@@ -716,7 +738,7 @@ code{color:#2be38c;word-break:break-all;font-size:13px}</style></head>
           const verifier = params.get("code_verifier") || "";
           const redirectUri = params.get("redirect_uri") || "";
           const clientId = params.get("client_id") || "";
-          const resource = params.get("resource") || "";
+          const resource = (params.get("resource") || "").replace(/\/+$/, "");
           if (!code || !verifier || !redirectUri || !clientId || !PKCE_VERIFIER_RE.test(verifier)) {
             return jsonResp({ error: "invalid_request" }, 400, corsHeaders(req, issuer, true));
           }

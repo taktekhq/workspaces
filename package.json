@@ -1,6 +1,6 @@
 {
   "name": "@taktekhq/workspaces",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Self-hosted, agent-agnostic MCP workspace gateway on Cloudflare Workers (connect once, use from any AI or IDE).",
   "license": "MIT",
   "type": "module",
@@ -11,7 +11,7 @@
   "scripts": {
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/**/*.test.ts",
+    "test": "node --experimental-strip-types --test 'src/**/*.test.ts'",
     "setup": "node scripts/setup.mjs",
     "approve": "node scripts/approve.mjs",
     "leak-check": "bash scripts/leak-check.sh",

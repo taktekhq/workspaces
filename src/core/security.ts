@@ -69,7 +69,7 @@ export function isLocalOnlyMarkdown(text: string): boolean {
   return /^\s*local_only\s*:\s*["']?(?:true|yes)["']?\s*(?:#.*)?$/im.test(m[1]);
 }
 
-export function isAllowedRedirectUri(raw: string): boolean {
+export function isAllowedRedirectUri(raw: string, allowedHostsCsv?: string): boolean {
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -77,11 +77,44 @@ export function isAllowedRedirectUri(raw: string): boolean {
     return false;
   }
   if (parsed.username || parsed.password || parsed.hash) return false;
-  if (parsed.protocol === "https:") return Boolean(parsed.hostname);
+  const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]";
   if (parsed.protocol === "http:") {
-    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]";
+    if (!isLocal) return false;
+  } else if (parsed.protocol !== "https:" || !parsed.hostname) {
+    return false;
   }
-  return false;
+  if (allowedHostsCsv && allowedHostsCsv.trim()) {
+    const allowed = allowedHostsCsv
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const host = parsed.hostname.toLowerCase();
+    if (!allowed.some((h) => host === h || host.endsWith(`.${h}`))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Validates that a CIMD client_id URL is a public HTTPS endpoint (blocks IP literals, ports, userinfo, internal TLDs).
+ */
+export function isSafePublicHttpsUrl(raw: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:") return false;
+  if (u.port || u.username || u.password || u.hash) return false;
+  if (!u.pathname || u.pathname === "/") return false;
+  const h = u.hostname.toLowerCase();
+  if (!h || !h.includes(".")) return false;
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return false;
+  if (h.startsWith("[") || h.includes(":")) return false; // IPv6 literal
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false; // IPv4 literal
+  return true;
 }
 
 export function toBase64Url(bytes: Uint8Array): string {
@@ -195,8 +228,12 @@ export function getCookie(req: Request, name: string): string | null {
 }
 
 export function canonicalJson(v: unknown): string {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
-  const keys = Object.keys(v as Record<string, unknown>).sort();
-  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson((v as Record<string, unknown>)[k])).join(",") + "}";
+  if (v === null || v === undefined) return "null";
+  if (typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",") + "]";
+  const obj = v as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k])).join(",") + "}";
 }

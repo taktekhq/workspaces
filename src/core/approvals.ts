@@ -51,7 +51,7 @@ export async function getApproval(env: WorkspaceEnv, id: string): Promise<Approv
 
 /**
  * Atomically claims an approval via R2 conditional put (etagDoesNotMatch: "*") BEFORE executing,
- * guaranteeing zero double-execution on retries or concurrent clicks.
+ * verifies args_sha256 integrity, and returns HTTP 502 if the approved action throws.
  */
 export async function executeApprovalDecision(
   env: WorkspaceEnv,
@@ -59,6 +59,7 @@ export async function executeApprovalDecision(
   decision: "approve" | "reject",
   decidedBy: string,
   actionMap: Map<string, ActionDef>,
+  expectedArgsSha256?: string,
 ): Promise<{ status: number; record?: ApprovalRecord; error?: string }> {
   const rec = await getApproval(env, id);
   if (!rec) return { status: 404, error: "Approval not found" };
@@ -67,7 +68,14 @@ export async function executeApprovalDecision(
     return { status: 410, record: rec, error: "Approval expired" };
   }
 
-  // Atomic single-use claim lock in strongly consistent R2.
+  const computedHash = await sha256Hex(canonicalJson(rec.args));
+  if (!(await constantTimeEquals(computedHash, rec.args_sha256))) {
+    return { status: 409, record: rec, error: "Approval args integrity check failed" };
+  }
+  if (expectedArgsSha256 && !(await constantTimeEquals(expectedArgsSha256, rec.args_sha256))) {
+    return { status: 409, record: rec, error: "Approval args hash mismatch" };
+  }
+
   const claim = await env.WORKSPACE_BUCKET.put(
     `_sys/approvals/claimed/${id}`,
     JSON.stringify({ decision, decidedBy, at: new Date().toISOString() }),
@@ -105,6 +113,7 @@ export async function executeApprovalDecision(
   }
 
   try {
+    if (def.validate) await def.validate(rec.args, env);
     const out = await def.run(rec.args, { env, actor: decidedBy });
     const rawStr = typeof out === "string" ? out : JSON.stringify(out, null, 2);
     rec.status = "approved";
@@ -124,7 +133,7 @@ export async function executeApprovalDecision(
     status: rec.status === "approved" ? "approved_ok" : "error",
     summary: rec.result_summary || rec.status,
   });
-  return { status: 200, record: rec };
+  return { status: rec.status === "approved" ? 200 : 502, record: rec, error: rec.status === "failed" ? rec.result_summary : undefined };
 }
 
 export async function handleApprovePage(
@@ -143,9 +152,7 @@ export async function handleApprovePage(
   }
 
   const auth = await verifyAccessJwt(req, env.ACCESS_TEAM_DOMAIN, approveAud, env.ACCESS_ALLOWED_EMAILS);
-  if (!auth.ok) {
-    return new Response("Access denied.", { status: 403 });
-  }
+  if (!auth.ok) return new Response("Access denied.", { status: 403 });
 
   const url = new URL(req.url);
   if (req.method === "GET") {
@@ -154,7 +161,7 @@ export async function handleApprovePage(
     const csrf = randomToken(24);
     await env.WORKSPACE_BUCKET.put(
       `_sys/csrf/${await sha256Hex(csrf)}`,
-      JSON.stringify({ id, email: auth.email, exp: Math.floor(Date.now() / 1000) + 600 }),
+      JSON.stringify({ id, email: auth.email, args_sha256: rec.args_sha256, exp: Math.floor(Date.now() / 1000) + 600 }),
     );
     const argsPretty = scrubSecrets(JSON.stringify(rec.args, null, 2), env).text;
     const isPending = rec.status === "pending" && rec.expires_at >= Math.floor(Date.now() / 1000);
@@ -214,16 +221,19 @@ ${
     if (!csrfForm || !csrfCookie || !(await constantTimeEquals(csrfForm, csrfCookie))) {
       return new Response("Invalid CSRF token", { status: 403 });
     }
-    const csrfKey = `_sys/csrf/${await sha256Hex(csrfForm)}`;
+    const csrfHash = await sha256Hex(csrfForm);
+    const csrfClaim = await env.WORKSPACE_BUCKET.put(`_sys/csrf_used/${csrfHash}`, "1", { onlyIf: { etagDoesNotMatch: "*" } });
+    if (csrfClaim === null) return new Response("CSRF token already used", { status: 403 });
+    const csrfKey = `_sys/csrf/${csrfHash}`;
     const csrfObj = await env.WORKSPACE_BUCKET.get(csrfKey);
     if (!csrfObj) return new Response("Expired CSRF token", { status: 403 });
-    const csrfData = (await csrfObj.json()) as { id: string; email: string; exp: number };
+    const csrfData = (await csrfObj.json()) as { id: string; email: string; args_sha256?: string; exp: number };
     await env.WORKSPACE_BUCKET.delete(csrfKey);
     if (csrfData.id !== id || csrfData.email !== auth.email || csrfData.exp < Math.floor(Date.now() / 1000)) {
       return new Response("CSRF mismatch", { status: 403 });
     }
 
-    const res = await executeApprovalDecision(env, id, decision, auth.email, actionMap);
+    const res = await executeApprovalDecision(env, id, decision, auth.email, actionMap, csrfData.args_sha256);
     const outText = res.record?.result_summary || res.error || "Done";
     return new Response(
       `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Approval Result</title>
@@ -251,11 +261,17 @@ export async function handleCliApprovalApi(
   }
   let body: { decision?: string };
   try {
-    body = (await req.json()) as { decision?: string };
+    const parsed = (await req.json()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return new Response(JSON.stringify({ error: "invalid_json" }), { status: 400, headers: { "Content-Type": "application/json" } });
+    }
+    body = parsed as { decision?: string };
   } catch {
     return new Response(JSON.stringify({ error: "invalid_json" }), { status: 400, headers: { "Content-Type": "application/json" } });
   }
-  const decision = body.decision === "approve" ? "approve" : "reject";
-  const res = await executeApprovalDecision(env, id, decision, "cli-admin", actionMap);
+  if (body.decision !== "approve" && body.decision !== "reject") {
+    return new Response(JSON.stringify({ error: "decision must be approve or reject" }), { status: 400, headers: { "Content-Type": "application/json" } });
+  }
+  const res = await executeApprovalDecision(env, id, body.decision, "cli-admin", actionMap);
   return new Response(JSON.stringify(res), { status: res.status, headers: { "Content-Type": "application/json" } });
 }

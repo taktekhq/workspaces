@@ -6,6 +6,7 @@ import {
   getCookie,
   isAllowedRedirectUri,
   isLocalOnlyMarkdown,
+  isSafePublicHttpsUrl,
   randomToken,
   sanitizeWorkspacePath,
   scrubSecrets,
@@ -33,6 +34,8 @@ interface StoredAuthCode {
 }
 
 const OAUTH_CSRF_COOKIE = "ws_oauth_csrf";
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://grok.com",
   "https://x.com",
@@ -49,7 +52,7 @@ function jsonResp(data: unknown, status = 200, extra?: Record<string, string>): 
 }
 
 function getSigningSecret(env: WorkspaceEnv): string {
-  return env.OAUTH_SIGNING_KEY || env.WORKSPACE_DIRECT_TOKEN || "";
+  return env.OAUTH_SIGNING_KEY || "";
 }
 
 function formatActionSchema(a: ActionDef) {
@@ -86,8 +89,8 @@ function fuzzySearchActions(actions: ActionDef[], query: string, providerFilter?
 
 export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<WorkspaceEnv> {
   const allowedOriginSet = new Set([...DEFAULT_ALLOWED_ORIGINS, ...(config.allowedOrigins || [])]);
-  const serverName = config.serverName || "taktek-workspace";
-  const serverVersion = config.serverVersion || "1.0.0";
+  const serverName = config.serverName || "agent-workspace";
+  const serverVersion = config.serverVersion || "1.0.1";
 
   function isOriginAllowed(origin: string | null, issuer: string): boolean {
     if (!origin) return true;
@@ -229,9 +232,34 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
     const extra = (config.extraTools || []).find((t) => t.name === name);
     if (extra) {
       try {
-        return await extra.handler(rawArgs, env);
+        const res = await extra.handler(rawArgs, env);
+        const scrubbedContent = (res.content || []).map((c) => ({
+          type: "text" as const,
+          text: scrubSecrets(String(c.text ?? ""), env).text.slice(0, 32768),
+        }));
+        const summary = scrubbedContent[0]?.text.slice(0, 240) || "ok";
+        await writeAudit(env, {
+          ts: new Date().toISOString(),
+          actor,
+          action: name,
+          provider: "extension",
+          tier: "draft",
+          status: res.isError ? "error" : "ok",
+          summary,
+        }).catch(() => {});
+        return { content: scrubbedContent, isError: res.isError };
       } catch (err) {
-        return fail(`Tool error: ${err instanceof Error ? err.message : String(err)}`);
+        const msg = scrubSecrets(err instanceof Error ? err.message : String(err), env).text;
+        await writeAudit(env, {
+          ts: new Date().toISOString(),
+          actor,
+          action: name,
+          provider: "extension",
+          tier: "draft",
+          status: "error",
+          summary: msg.slice(0, 240),
+        }).catch(() => {});
+        return fail(`Tool error: ${msg}`);
       }
     }
 
@@ -296,23 +324,27 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
           );
         }
 
-        // Mobile clients occasionally double-serialize args as a JSON string.
         let parsedArgs: Record<string, unknown> = {};
         if (typeof rawArgs.args === "string") {
           try {
             const p = JSON.parse(rawArgs.args) as unknown;
-            if (p && typeof p === "object" && !Array.isArray(p)) parsedArgs = p as Record<string, unknown>;
+            if (!p || typeof p !== "object" || Array.isArray(p)) {
+              return fail(JSON.stringify({ error: "args JSON string must decode to a plain object", expected: formatActionSchema(def) }, null, 2));
+            }
+            parsedArgs = p as Record<string, unknown>;
           } catch {
             return fail(JSON.stringify({ error: "args string is not valid JSON", expected: formatActionSchema(def) }, null, 2));
           }
-        } else if (rawArgs.args && typeof rawArgs.args === "object" && !Array.isArray(rawArgs.args)) {
+        } else if (rawArgs.args !== undefined && rawArgs.args !== null) {
+          if (typeof rawArgs.args !== "object" || Array.isArray(rawArgs.args)) {
+            return fail(JSON.stringify({ error: "args must be a plain object", expected: formatActionSchema(def) }, null, 2));
+          }
           parsedArgs = rawArgs.args as Record<string, unknown>;
         }
         if (def.normalize) {
           parsedArgs = def.normalize(parsedArgs);
         }
 
-        // Validate required parameters and return self-healing schema + example on mismatch.
         const missing: string[] = [];
         for (const [k, spec] of Object.entries(def.params)) {
           if (spec.required && (parsedArgs[k] === undefined || parsedArgs[k] === null || parsedArgs[k] === "")) {
@@ -327,6 +359,10 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
               2,
             ),
           );
+        }
+
+        if (def.validate) {
+          await def.validate(parsedArgs, env);
         }
 
         const effectiveTier = def.resolveTier ? def.resolveTier(parsedArgs, env) : def.tier;
@@ -391,18 +427,28 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
 
   async function resolveClient(env: WorkspaceEnv, clientId: string): Promise<{ name: string; redirect_uris: string[] } | null> {
     const stateless = await verifyStatelessClientId(clientId, getSigningSecret(env));
-    if (stateless) return { name: stateless.n, redirect_uris: stateless.r };
-    if (clientId.startsWith("https://")) {
+    if (stateless) return { name: stateless.n.slice(0, 80), redirect_uris: stateless.r };
+    if (isSafePublicHttpsUrl(clientId)) {
       try {
         const u = new URL(clientId);
-        if (u.protocol !== "https:" || u.hostname === "localhost" || u.hostname === "127.0.0.1") return null;
-        const r = await fetch(u.toString(), { headers: { Accept: "application/json", "User-Agent": `${serverName}/${serverVersion}` } });
+        const r = await fetch(u.toString(), {
+          redirect: "error",
+          signal: AbortSignal.timeout(3000),
+          headers: { Accept: "application/json", "User-Agent": `${serverName}/${serverVersion}` },
+        });
         if (!r.ok) return null;
-        const doc = (await r.json()) as { client_id?: string; client_name?: string; redirect_uris?: unknown };
+        const rawText = await r.text();
+        if (rawText.length > 16384) return null;
+        const doc = JSON.parse(rawText) as { client_id?: string; client_name?: string; redirect_uris?: unknown };
         if (doc.client_id !== clientId || !Array.isArray(doc.redirect_uris)) return null;
-        const uris = doc.redirect_uris.filter((x): x is string => typeof x === "string" && isAllowedRedirectUri(x)).slice(0, 10);
+        const uris = doc.redirect_uris
+          .filter((x): x is string => typeof x === "string" && isAllowedRedirectUri(x, env.OAUTH_ALLOWED_REDIRECT_HOSTS))
+          .slice(0, 10);
         if (uris.length === 0) return null;
-        return { name: typeof doc.client_name === "string" ? doc.client_name : u.hostname, redirect_uris: uris };
+        return {
+          name: (typeof doc.client_name === "string" ? doc.client_name : u.hostname).slice(0, 80),
+          redirect_uris: uris,
+        };
       } catch {
         return null;
       }
@@ -419,7 +465,7 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
 
       if (config.extraRoutes) {
         const custom = await config.extraRoutes(req, env, {
-          callTool: (n, a) => handleToolCall(n, a, env, "admin-ui", issuer),
+          callTool: (n, a, actor = "admin-ui") => handleToolCall(n, a, env, actor, issuer),
           listActiveProviders: () =>
             config.providers.map((p) => ({
               id: p.id,
@@ -440,19 +486,11 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
       }
 
       if (req.method === "OPTIONS") {
-        return new Response(null, { status: 204, headers: corsHeaders(req, issuer, path.startsWith("/.well-known/")) });
+        const isPublic = path.startsWith("/.well-known/") || path === "/register" || path === "/token" || path === "/healthz";
+        return new Response(null, { status: 204, headers: corsHeaders(req, issuer, isPublic) });
       }
       if (path === "/healthz") {
-        return jsonResp(
-          {
-            ok: true,
-            service: serverName,
-            auth_mode: (env.AUTH_MODE || "cli_only").toLowerCase(),
-            providers: config.providers.filter((p) => p.isConfigured(env)).map((p) => p.id),
-          },
-          200,
-          corsHeaders(req, issuer, true),
-        );
+        return jsonResp({ ok: true }, 200, corsHeaders(req, issuer, true));
       }
       if (path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp") {
         return jsonResp(
@@ -485,7 +523,6 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
         );
       }
 
-      // Stateless HMAC-signed OAuth 2.1 DCR (0 KV writes).
       if (path === "/register") {
         if (req.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
         const signingSecret = getSigningSecret(env);
@@ -494,7 +531,11 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
         if (raw.length > 4096) return jsonResp({ error: "invalid_client_metadata" }, 413, corsHeaders(req, issuer, true));
         let body: Record<string, unknown>;
         try {
-          body = JSON.parse(raw) as Record<string, unknown>;
+          const parsed = JSON.parse(raw) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return jsonResp({ error: "invalid_client_metadata" }, 400, corsHeaders(req, issuer, true));
+          }
+          body = parsed as Record<string, unknown>;
         } catch {
           return jsonResp({ error: "invalid_client_metadata" }, 400, corsHeaders(req, issuer, true));
         }
@@ -503,7 +544,7 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
         }
         const uris: string[] = [];
         for (const u of body.redirect_uris) {
-          if (typeof u !== "string" || !isAllowedRedirectUri(u)) {
+          if (typeof u !== "string" || !isAllowedRedirectUri(u, env.OAUTH_ALLOWED_REDIRECT_HOSTS)) {
             return jsonResp({ error: "invalid_redirect_uri" }, 400, corsHeaders(req, issuer, true));
           }
           uris.push(u);
@@ -527,7 +568,6 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
         );
       }
 
-      // OAuth 2.1 /authorize (fail closed unless AUTH_MODE=access with Cloudflare Zero Trust).
       if (path === "/authorize") {
         const mode = (env.AUTH_MODE || "cli_only").toLowerCase();
         if (mode !== "access" || !env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !env.ACCESS_ALLOWED_EMAILS) {
@@ -540,6 +580,7 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
         if (!auth.ok) return jsonResp({ error: "access_denied" }, 403);
 
         if (req.method === "GET") {
+          const responseType = url.searchParams.get("response_type") || "code";
           const clientId = url.searchParams.get("client_id") || "";
           const redirectUri = url.searchParams.get("redirect_uri") || "";
           const state = url.searchParams.get("state") || "";
@@ -547,7 +588,15 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
           const method = url.searchParams.get("code_challenge_method") || "S256";
           const resource = url.searchParams.get("resource") || `${issuer}/mcp`;
           const scope = url.searchParams.get("scope") || "workspace";
-          if (!clientId || !redirectUri || !codeChallenge || method !== "S256" || !isAllowedRedirectUri(redirectUri)) {
+          if (
+            responseType !== "code" ||
+            !clientId ||
+            !redirectUri ||
+            !PKCE_CHALLENGE_RE.test(codeChallenge) ||
+            method !== "S256" ||
+            !isAllowedRedirectUri(redirectUri, env.OAUTH_ALLOWED_REDIRECT_HOSTS) ||
+            (resource !== `${issuer}/mcp` && resource !== issuer)
+          ) {
             return new Response("Invalid OAuth 2.1 PKCE (S256) request.", { status: 400 });
           }
           const client = await resolveClient(env, clientId);
@@ -557,7 +606,16 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
           const csrf = randomToken(24);
           await env.WORKSPACE_BUCKET.put(
             `_sys/oauth_csrf/${await sha256Hex(csrf)}`,
-            JSON.stringify({ client_id: clientId, redirect_uri: redirectUri, code_challenge: codeChallenge, state, resource, scope, exp: Math.floor(Date.now() / 1000) + 300 }),
+            JSON.stringify({
+              client_id: clientId,
+              redirect_uri: redirectUri,
+              code_challenge: codeChallenge,
+              state,
+              resource,
+              scope,
+              email: auth.email,
+              exp: Math.floor(Date.now() / 1000) + 300,
+            }),
           );
           const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Approve Access</title>
 <style>body{font-family:ui-monospace,Menlo,monospace;max-width:440px;margin:56px auto;padding:0 16px;background:#0d0d0e;color:#f4f2ee;line-height:1.5}
@@ -594,12 +652,26 @@ code{color:#2be38c;word-break:break-all;font-size:13px}</style></head>
           if (!csrfForm || !csrfCookie || !(await constantTimeEquals(csrfForm, csrfCookie))) {
             return new Response("Invalid CSRF", { status: 403 });
           }
-          const key = `_sys/oauth_csrf/${await sha256Hex(csrfForm)}`;
+          const csrfHash = await sha256Hex(csrfForm);
+          const csrfClaim = await env.WORKSPACE_BUCKET.put(`_sys/oauth_csrf_used/${csrfHash}`, "1", { onlyIf: { etagDoesNotMatch: "*" } });
+          if (csrfClaim === null) return new Response("CSRF already used", { status: 403 });
+          const key = `_sys/oauth_csrf/${csrfHash}`;
           const obj = await env.WORKSPACE_BUCKET.get(key);
           if (!obj) return new Response("Authorization expired", { status: 400 });
-          const saved = (await obj.json()) as { client_id: string; redirect_uri: string; code_challenge: string; state: string; resource: string; scope: string; exp: number };
+          const saved = (await obj.json()) as {
+            client_id: string;
+            redirect_uri: string;
+            code_challenge: string;
+            state: string;
+            resource: string;
+            scope: string;
+            email: string;
+            exp: number;
+          };
           await env.WORKSPACE_BUCKET.delete(key);
-          if (saved.exp < Math.floor(Date.now() / 1000)) return new Response("Authorization expired", { status: 400 });
+          if (saved.email !== auth.email || saved.exp < Math.floor(Date.now() / 1000)) {
+            return new Response("Authorization expired", { status: 400 });
+          }
 
           const code = randomToken(32);
           const rec: StoredAuthCode = {
@@ -644,14 +716,23 @@ code{color:#2be38c;word-break:break-all;font-size:13px}</style></head>
           const verifier = params.get("code_verifier") || "";
           const redirectUri = params.get("redirect_uri") || "";
           const clientId = params.get("client_id") || "";
-          if (!code || !verifier || !redirectUri) return jsonResp({ error: "invalid_request" }, 400, corsHeaders(req, issuer, true));
-          const key = `code:${await sha256Hex(code)}`;
+          const resource = params.get("resource") || "";
+          if (!code || !verifier || !redirectUri || !clientId || !PKCE_VERIFIER_RE.test(verifier)) {
+            return jsonResp({ error: "invalid_request" }, 400, corsHeaders(req, issuer, true));
+          }
+          const codeHash = await sha256Hex(code);
+          const claim = await env.WORKSPACE_BUCKET.put(`_sys/oauth_used/code-${codeHash}`, "1", { onlyIf: { etagDoesNotMatch: "*" } });
+          if (claim === null) return jsonResp({ error: "invalid_grant" }, 400, corsHeaders(req, issuer, true));
+          const key = `code:${codeHash}`;
           const raw = await env.WORKSPACE_KV.get(key);
           if (!raw) return jsonResp({ error: "invalid_grant" }, 400, corsHeaders(req, issuer, true));
           await env.WORKSPACE_KV.delete(key);
           const rec = JSON.parse(raw) as StoredAuthCode;
-          if (rec.redirect_uri !== redirectUri || (clientId && rec.client_id !== clientId)) {
+          if (rec.redirect_uri !== redirectUri || rec.client_id !== clientId) {
             return jsonResp({ error: "invalid_grant" }, 400, corsHeaders(req, issuer, true));
+          }
+          if (resource && resource !== rec.resource && resource !== `${issuer}/mcp`) {
+            return jsonResp({ error: "invalid_target" }, 400, corsHeaders(req, issuer, true));
           }
           if (!(await constantTimeEquals(await sha256Base64Url(verifier), rec.code_challenge))) {
             return jsonResp({ error: "invalid_grant" }, 400, corsHeaders(req, issuer, true));
@@ -669,12 +750,15 @@ code{color:#2be38c;word-break:break-all;font-size:13px}</style></head>
         if (grant === "refresh_token") {
           const ref = params.get("refresh_token") || "";
           const clientId = params.get("client_id") || "";
-          if (!ref) return jsonResp({ error: "invalid_request" }, 400, corsHeaders(req, issuer, true));
-          const refKey = `ref:${await sha256Hex(ref)}`;
+          if (!ref || !clientId) return jsonResp({ error: "invalid_request" }, 400, corsHeaders(req, issuer, true));
+          const refHash = await sha256Hex(ref);
+          const claim = await env.WORKSPACE_BUCKET.put(`_sys/oauth_used/ref-${refHash}`, "1", { onlyIf: { etagDoesNotMatch: "*" } });
+          if (claim === null) return jsonResp({ error: "invalid_grant" }, 400, corsHeaders(req, issuer, true));
+          const refKey = `ref:${refHash}`;
           const raw = await env.WORKSPACE_KV.get(refKey);
           if (!raw) return jsonResp({ error: "invalid_grant" }, 400, corsHeaders(req, issuer, true));
           const rec = JSON.parse(raw) as StoredAuthCode;
-          if (clientId && rec.client_id !== clientId) return jsonResp({ error: "invalid_grant" }, 400, corsHeaders(req, issuer, true));
+          if (rec.client_id !== clientId) return jsonResp({ error: "invalid_grant" }, 400, corsHeaders(req, issuer, true));
           const accessToken = randomToken(32);
           const nextRefresh = randomToken(32);
           const ttl = 60 * 60 * 24 * 30;
@@ -707,7 +791,11 @@ code{color:#2be38c;word-break:break-all;font-size:13px}</style></head>
 
         let rpc: JsonRpcRequest;
         try {
-          rpc = (await req.json()) as JsonRpcRequest;
+          const parsed = (await req.json()) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return jsonResp({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 200, corsHeaders(req, issuer));
+          }
+          rpc = parsed as JsonRpcRequest;
         } catch {
           return jsonResp({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 200, corsHeaders(req, issuer));
         }
@@ -735,9 +823,9 @@ code{color:#2be38c;word-break:break-all;font-size:13px}</style></head>
           case "tools/list":
             return jsonResp({ jsonrpc: "2.0", id: rpc.id ?? null, result: { tools: buildToolsList(env) } }, 200, corsHeaders(req, issuer));
           case "tools/call": {
-            const p = rpc.params || {};
+            const p = rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params) ? rpc.params : {};
             const tName = typeof p.name === "string" ? p.name : "";
-            const tArgs = (p.arguments && typeof p.arguments === "object" ? p.arguments : {}) as Record<string, unknown>;
+            const tArgs = (p.arguments && typeof p.arguments === "object" && !Array.isArray(p.arguments) ? p.arguments : {}) as Record<string, unknown>;
             const result = await handleToolCall(tName, tArgs, env, auth.actor, issuer);
             return jsonResp({ jsonrpc: "2.0", id: rpc.id ?? null, result }, 200, corsHeaders(req, issuer));
           }
@@ -760,7 +848,7 @@ code{color:#2be38c;word-break:break-all;font-size:13px}</style></head>
             );
           }
           case "prompts/get": {
-            const p = rpc.params || {};
+            const p = rpc.params && typeof rpc.params === "object" && !Array.isArray(rpc.params) ? rpc.params : {};
             const slug = (typeof p.name === "string" ? p.name : "").replace(/^skill:/, "");
             if (!slug || /[\\/]/.test(slug) || slug.includes("..")) {
               return jsonResp({ jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32602, message: "Invalid skill name" } }, 200, corsHeaders(req, issuer));
@@ -777,7 +865,7 @@ code{color:#2be38c;word-break:break-all;font-size:13px}</style></head>
             if (isLocalOnlyMarkdown(text)) {
               return jsonResp({ jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32602, message: "Restricted skill" } }, 200, corsHeaders(req, issuer));
             }
-            const promptArgs = (p.arguments && typeof p.arguments === "object" ? p.arguments : {}) as Record<string, unknown>;
+            const promptArgs = (p.arguments && typeof p.arguments === "object" && !Array.isArray(p.arguments) ? p.arguments : {}) as Record<string, unknown>;
             const extraCtx = typeof promptArgs.context === "string" && promptArgs.context.trim() ? `\n\n## Task Context\n${promptArgs.context.trim()}` : "";
             const bodyText = scrubSecrets(text + extraCtx, env).text;
             return jsonResp(

@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  canonicalJson,
   isAllowedRedirectUri,
   isLocalOnlyMarkdown,
+  isSafePublicHttpsUrl,
   sanitizeWorkspacePath,
   scrubSecrets,
   signStatelessClientId,
@@ -10,6 +12,7 @@ import {
 } from "./security.ts";
 import { stripeProvider } from "../providers/stripe.ts";
 import { cloudflareProvider } from "../providers/cloudflare.ts";
+import { githubProvider } from "../providers/github.ts";
 import type { WorkspaceEnv } from "./types.ts";
 
 test("sanitizeWorkspacePath jails files under ws/ and blocks traversal", () => {
@@ -19,6 +22,11 @@ test("sanitizeWorkspacePath jails files under ws/ and blocks traversal", () => {
   assert.equal(sanitizeWorkspacePath(".git/config"), null);
   assert.equal(sanitizeWorkspacePath("/etc/passwd"), null);
   assert.equal(sanitizeWorkspacePath("a%2fb"), null);
+});
+
+test("canonicalJson omits undefined object keys consistently across JSON round-trip", () => {
+  const input = { b: 1, a: undefined, c: [1, undefined, 2] };
+  assert.equal(canonicalJson(input), canonicalJson(JSON.parse(JSON.stringify(input))));
 });
 
 test("scrubSecrets redacts regex patterns AND live env secret values (raw + URL-encoded)", () => {
@@ -49,30 +57,56 @@ test("stateless HMAC DCR client_id signs, verifies, and rejects tampering", asyn
   assert.equal(await verifyStatelessClientId(cid, "wrong-secret"), null);
 });
 
-test("isLocalOnlyMarkdown and isAllowedRedirectUri edge cases", () => {
+test("isLocalOnlyMarkdown, isAllowedRedirectUri, and isSafePublicHttpsUrl edge cases", () => {
   assert.equal(isLocalOnlyMarkdown("\uFEFF---\r\nlocal_only: \"true\" # note\r\n---"), true);
   assert.equal(isLocalOnlyMarkdown("---\nstatus: verified\n---\nbody"), false);
   assert.equal(isAllowedRedirectUri("https://grok.com/callback"), true);
+  assert.equal(isAllowedRedirectUri("https://grok.com/callback", "claude.ai"), false);
   assert.equal(isAllowedRedirectUri("http://127.0.0.1:8080/cb"), true);
   assert.equal(isAllowedRedirectUri("http://evil.example/cb"), false);
-  assert.equal(isAllowedRedirectUri("javascript:alert(1)"), false);
+  assert.equal(isSafePublicHttpsUrl("https://client.example.com/oauth.json"), true);
+  assert.equal(isSafePublicHttpsUrl("https://169.254.169.254/latest"), false);
+  assert.equal(isSafePublicHttpsUrl("https://[::1]/meta.json"), false);
+  assert.equal(isSafePublicHttpsUrl("https://app.internal/meta.json"), false);
+  assert.equal(isSafePublicHttpsUrl("https://example.com:8443/meta.json"), false);
 });
 
-test("stripe provider refuses full sk_live_ key and cloudflare refuses unallowlisted zone", async () => {
+test("stripe allowlist, github traversal/NaN, and cloudflare DNS allowlist guards", async () => {
   const bal = stripeProvider.actions.find((a) => a.id === "stripe.balance")!;
   const fullLiveKey = ["sk", "live", "fullkey1234567890"].join("_");
+  assert.equal(stripeProvider.isConfigured({ STRIPE_API_KEY: fullLiveKey } as unknown as WorkspaceEnv), false);
   await assert.rejects(
     () => bal.run({}, { env: { STRIPE_API_KEY: fullLiveKey } as unknown as WorkspaceEnv, actor: "test" }),
-    /Refusing full sk_live_/,
+    /requires a restricted/,
+  );
+
+  const readFile = githubProvider.actions.find((a) => a.id === "github.read_file")!;
+  await assert.rejects(
+    () => readFile.run({ repo: "acme/api", path: "../../../actions/secrets" }, { env: { GITHUB_TOKEN: "tok" } as unknown as WorkspaceEnv, actor: "test" }),
+    /Path traversal/,
+  );
+  const mergePr = githubProvider.actions.find((a) => a.id === "github.merge_pr")!;
+  assert.throws(
+    () => mergePr.validate!({ repo: "acme/api", pull_number: "not-a-num" }, {} as WorkspaceEnv),
+    /positive integer/,
   );
 
   const dns = cloudflareProvider.actions.find((a) => a.id === "cloudflare.upsert_dns")!;
-  await assert.rejects(
+  const zid = "0123456789abcdef0123456789abcdef";
+  assert.throws(
     () =>
-      dns.run(
-        { zone_id: "zone-unlisted", type: "CNAME", name: "a.example.com", content: "b.example.com" },
-        { env: { CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_ALLOWED_ZONES: "zone-ok" } as unknown as WorkspaceEnv, actor: "test" },
+      dns.validate!(
+        { zone_id: zid, type: "MX", name: "mail.example.com", content: "evil.example" },
+        { CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_ALLOWED_ZONES: zid } as unknown as WorkspaceEnv,
       ),
-    /CLOUDFLARE_ALLOWED_ZONES/,
+    /must be one of A, AAAA, CNAME, TXT/,
+  );
+  assert.throws(
+    () =>
+      dns.validate!(
+        { zone_id: zid, type: "TXT", name: "_acme-challenge.example.com", content: "x" },
+        { CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_ALLOWED_ZONES: zid } as unknown as WorkspaceEnv,
+      ),
+    /Protected DNS name/,
   );
 });

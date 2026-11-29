@@ -17,6 +17,8 @@ interface JwkKey extends JsonWebKey {
   kid?: string;
 }
 
+let lastBypassMs = 0;
+
 async function fetchJwks(teamDomain: string, bypassCache = false): Promise<JwkKey[]> {
   const qs = bypassCache ? `?_t=${Date.now()}` : "";
   const resp = await fetch(`https://${teamDomain}/cdn-cgi/access/certs${qs}`, {
@@ -29,7 +31,7 @@ async function fetchJwks(teamDomain: string, bypassCache = false): Promise<JwkKe
 
 /**
  * Cryptographically verifies Cloudflare Zero Trust Access JWT (RS256) against team JWKS,
- * retrying without cache on kid miss so key rotations never lock out users.
+ * retrying without cache at most once per 60s on kid miss so key rotations work without DoS risk.
  */
 export async function verifyAccessJwt(
   req: Request,
@@ -67,7 +69,8 @@ export async function verifyAccessJwt(
     return { ok: false };
   }
   let jwk = keys.find((k) => k.kid === header.kid);
-  if (!jwk) {
+  if (!jwk && Date.now() - lastBypassMs > 60_000) {
+    lastBypassMs = Date.now();
     try {
       keys = await fetchJwks(teamDomain, true);
       jwk = keys.find((k) => k.kid === header.kid);
@@ -75,7 +78,7 @@ export async function verifyAccessJwt(
       return { ok: false };
     }
   }
-  if (!jwk) return { ok: false };
+  if (!jwk || jwk.kty !== "RSA" || (jwk.alg && jwk.alg !== "RS256")) return { ok: false };
 
   try {
     const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);

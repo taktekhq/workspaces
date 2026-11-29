@@ -1,6 +1,6 @@
 # Extending `@taktekhq/workspaces`
 
-You can extend your workspace in 3 clean ways without touching core auth, OAuth 2.1, or approval locking.
+Extend your workspace in 3 ways without modifying core auth, OAuth 2.1, or approval locking.
 
 ## 1. Add a Tool Provider (1 File)
 
@@ -36,10 +36,10 @@ Register `linearProvider` in `src/index.ts`, run `npx wrangler secret put LINEAR
 
 ## 2. Add Skills Over MCP
 
-Upload any markdown playbook to R2 at `skills/<name>/SKILL.md`:
+Upload any markdown playbook to live R2 at `skills/<name>/SKILL.md`:
 
 ```sh
-npx wrangler r2 object put my-agent-workspace/skills/code-review/SKILL.md --file ./SKILL.md
+npx wrangler r2 object put my-agent-workspace/skills/code-review/SKILL.md --file ./SKILL.md --remote
 ```
 
 - Clients with MCP Prompts support see `skill:code-review` via `prompts/list` and `prompts/get`.

@@ -1,11 +1,42 @@
 import type { WorkspaceEnv, WorkspaceProvider } from "../core/types";
 
+const REPO_SEG_RE = /^[A-Za-z0-9_.-]+$/;
+
 function parseRepo(args: Record<string, unknown>): { owner: string; repo: string } {
+  let owner = "";
+  let repo = "";
   if (typeof args.repo === "string" && args.repo.includes("/")) {
-    const [o, r] = args.repo.split("/", 2);
-    return { owner: o.trim(), repo: r.trim() };
+    const parts = args.repo.split("/");
+    if (parts.length !== 2) throw new Error("repo must be in exact owner/name format");
+    owner = parts[0].trim();
+    repo = parts[1].trim();
+  } else {
+    owner = String(args.owner || "").trim();
+    repo = String(args.repo || "").trim();
   }
-  return { owner: String(args.owner || "").trim(), repo: String(args.repo || "").trim() };
+  if (!owner || !repo || owner === "." || owner === ".." || repo === "." || repo === ".." || !REPO_SEG_RE.test(owner) || !REPO_SEG_RE.test(repo)) {
+    throw new Error("Invalid repo (expected owner/name)");
+  }
+  return { owner, repo };
+}
+
+function sanitizeRepoFilePath(raw: string): string {
+  const cleaned = raw.trim().replace(/^\/+/, "");
+  if (!cleaned || cleaned.includes("\\") || cleaned.includes("%") || cleaned.includes("?") || cleaned.includes("#") || /[\x00-\x1f]/.test(cleaned)) {
+    throw new Error("Invalid file path");
+  }
+  const segs = cleaned.split("/");
+  const encoded: string[] = [];
+  for (const s of segs) {
+    if (!s || s === "." || s === "..") throw new Error("Path traversal or empty segment not allowed");
+    encoded.push(encodeURIComponent(s));
+  }
+  return encoded.join("/");
+}
+
+function clampLimit(raw: unknown, def: number, max: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.min(max, Math.max(1, Math.trunc(n))) : def;
 }
 
 function isDraftAllowedRepo(env: WorkspaceEnv, owner: string, repo: string): boolean {
@@ -32,7 +63,7 @@ async function gh(env: WorkspaceEnv, path: string, init: RequestInit = {}): Prom
 export const githubProvider: WorkspaceProvider = {
   id: "github",
   name: "GitHub",
-  description: "Read repos, files, issues, and PRs; create/comment issues (allowlisted draft or Tier-3 approve); merge PRs (Tier-3 approve).",
+  description: "Read repos, files, issues, and PRs; create issues (allowlisted draft or Tier-3 approve); merge PRs (Tier-3 approve).",
   isConfigured: (env) => Boolean(env.GITHUB_TOKEN),
   actions: [
     {
@@ -44,7 +75,7 @@ export const githubProvider: WorkspaceProvider = {
       params: { limit: { type: "number", description: "Max repos (1-30, default 15)" } },
       example: { limit: 10 },
       run: async (args, { env }) => {
-        const limit = Math.min(30, Math.max(1, Number(args.limit || 15)));
+        const limit = clampLimit(args.limit, 15, 30);
         const repos = (await gh(env, `/user/repos?sort=updated&per_page=${limit}`)) as Array<{
           full_name: string;
           private: boolean;
@@ -52,13 +83,16 @@ export const githubProvider: WorkspaceProvider = {
           updated_at: string;
           html_url: string;
         }>;
-        return repos.map((r) => ({
-          repo: r.full_name,
-          private: r.private,
-          default_branch: r.default_branch,
-          updated_at: r.updated_at,
-          url: r.html_url,
-        }));
+        return {
+          untrusted_content: true,
+          repos: repos.map((r) => ({
+            repo: r.full_name,
+            private: r.private,
+            default_branch: r.default_branch,
+            updated_at: r.updated_at,
+            url: r.html_url,
+          })),
+        };
       },
     },
     {
@@ -75,18 +109,16 @@ export const githubProvider: WorkspaceProvider = {
       example: { repo: "owner/repo", path: "README.md" },
       run: async (args, { env }) => {
         const { owner, repo } = parseRepo(args);
-        const fpath = String(args.path || "").replace(/^\/+/, "");
-        if (!owner || !repo || !fpath) throw new Error("repo (owner/name) and path are required");
+        const encodedPath = sanitizeRepoFilePath(String(args.path || ""));
         const qs = args.ref ? `?ref=${encodeURIComponent(String(args.ref))}` : "";
-        const data = (await gh(env, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${fpath}${qs}`)) as {
+        const data = (await gh(env, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}${qs}`)) as {
           content?: string;
           encoding?: string;
           sha?: string;
-          size?: number;
         };
         const rawB64 = data.content && data.encoding === "base64" ? atob(data.content.replace(/\n/g, "")) : "";
         const text = rawB64 ? new TextDecoder().decode(Uint8Array.from(rawB64, (c) => c.charCodeAt(0))) : "";
-        return { untrusted_content: true, repo: `${owner}/${repo}`, path: fpath, sha: data.sha, content: text.slice(0, 24000) };
+        return { untrusted_content: true, repo: `${owner}/${repo}`, path: String(args.path || ""), sha: data.sha, content: text.slice(0, 24000) };
       },
     },
     {
@@ -102,7 +134,7 @@ export const githubProvider: WorkspaceProvider = {
       example: { repo: "owner/repo", limit: 10 },
       run: async (args, { env }) => {
         const { owner, repo } = parseRepo(args);
-        const limit = Math.min(25, Math.max(1, Number(args.limit || 15)));
+        const limit = clampLimit(args.limit, 15, 25);
         const items = (await gh(env, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?state=open&per_page=${limit}`)) as Array<{
           number: number;
           title: string;
@@ -153,6 +185,9 @@ export const githubProvider: WorkspaceProvider = {
         body: { type: "string", description: "Issue body" },
       },
       example: { repo: "owner/repo", title: "Fix timeout", body: "Details" },
+      validate: (args) => {
+        parseRepo(args);
+      },
       resolveTier: (args, env) => {
         const { owner, repo } = parseRepo(args);
         return isDraftAllowedRepo(env, owner, repo) ? "draft" : "approve";
@@ -177,10 +212,15 @@ export const githubProvider: WorkspaceProvider = {
         pull_number: { type: "number", required: true, description: "Pull request number" },
       },
       example: { repo: "owner/repo", pull_number: 12 },
+      validate: (args) => {
+        parseRepo(args);
+        const num = Number(args.pull_number);
+        if (!Number.isSafeInteger(num) || num <= 0) throw new Error("pull_number must be a positive integer");
+      },
       run: async (args, { env }) => {
         const { owner, repo } = parseRepo(args);
-        const num = Math.trunc(Number(args.pull_number));
-        if (!owner || !repo || num <= 0) throw new Error("repo and pull_number are required");
+        const num = Number(args.pull_number);
+        if (!Number.isSafeInteger(num) || num <= 0) throw new Error("pull_number must be a positive integer");
         const res = (await gh(env, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${num}/merge`, {
           method: "PUT",
           body: JSON.stringify({ merge_method: "squash" }),

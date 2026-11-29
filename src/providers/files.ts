@@ -3,7 +3,7 @@ import { isLocalOnlyMarkdown, sanitizeWorkspacePath, scrubSecrets } from "../cor
 import type { WorkspaceProvider } from "../core/types";
 
 const MAX_FILE_BYTES = 256 * 1024;
-const MAX_SEARCH_OBJECTS = 100;
+const MAX_SEARCH_OBJECTS = 40;
 
 export const filesProvider: WorkspaceProvider = {
   id: "files",
@@ -80,6 +80,9 @@ export const filesProvider: WorkspaceProvider = {
       tags: ["delete", "remove", "rm", "file"],
       params: { path: { type: "string", required: true, description: "Relative path inside ws/" } },
       example: { path: "plans/old.md" },
+      validate: (args) => {
+        if (!sanitizeWorkspacePath(String(args.path || ""))) throw new Error("Invalid path");
+      },
       run: async (args, { env }) => {
         const clean = sanitizeWorkspacePath(String(args.path || ""));
         if (!clean) throw new Error("Invalid path");
@@ -91,7 +94,7 @@ export const filesProvider: WorkspaceProvider = {
       id: "files.search",
       provider: "files",
       tier: "read",
-      description: "Search across up to 100 shared scratch files under ws/.",
+      description: "Search across up to 40 shared scratch files under ws/.",
       tags: ["search", "grep", "find", "files"],
       params: { query: { type: "string", required: true, description: "Keyword or phrase" } },
       example: { query: "migration" },
@@ -101,6 +104,7 @@ export const filesProvider: WorkspaceProvider = {
         const listed = await env.WORKSPACE_BUCKET.list({ prefix: "ws/", limit: MAX_SEARCH_OBJECTS });
         const hits: Array<{ path: string; snippet: string }> = [];
         for (const objMeta of listed.objects) {
+          if (hits.length >= 10) break;
           if (objMeta.size > MAX_FILE_BYTES) continue;
           const obj = await env.WORKSPACE_BUCKET.get(objMeta.key);
           if (!obj) continue;
@@ -111,7 +115,7 @@ export const filesProvider: WorkspaceProvider = {
             hits.push({ path: objMeta.key.slice(3), snippet: text.slice(start, start + 200).replace(/\s+/g, " ").trim() });
           }
         }
-        return { query: q, hits: hits.slice(0, 10) };
+        return { query: q, hits };
       },
     },
     {
@@ -125,7 +129,9 @@ export const filesProvider: WorkspaceProvider = {
       run: async (args, { env }) => {
         const slug = String(args.name || "").trim().replace(/^skill:/, "");
         if (!slug || /[\\/]/.test(slug) || slug.includes("..")) throw new Error("Invalid skill name");
-        const obj = await env.WORKSPACE_BUCKET.get(`skills/${slug}/SKILL.md`);
+        const clean = sanitizeWorkspacePath(`skills/${slug}/SKILL.md`);
+        if (!clean) throw new Error("Invalid skill path");
+        const obj = await env.WORKSPACE_BUCKET.get(clean);
         if (!obj) throw new Error(`Skill not found: ${slug}`);
         const text = await obj.text();
         if (isLocalOnlyMarkdown(text)) throw new Error("Restricted skill");

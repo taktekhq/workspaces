@@ -18,14 +18,18 @@
   // ],
   "vars": {
     "AUTH_MODE": "cli_only",
-    "ISSUER": "https://workspace.example.com",
+    // Stage 1 leaves ISSUER unset so OAuth metadata falls back to your workers.dev origin automatically.
     // Stage 2 (AUTH_MODE = "access"):
+    // "ISSUER": "https://workspace.example.com",
     // "ACCESS_TEAM_DOMAIN": "your-team.cloudflareaccess.com",
     // "ACCESS_AUD": "<authorize-access-app-aud>",
-    // "APPROVE_ACCESS_AUD": "<optional-separate-approve-app-aud>",
+    // "APPROVE_ACCESS_AUD": "<approve-access-app-aud>",
     // "ACCESS_ALLOWED_EMAILS": "you@example.com",
-    // Optional provider guardrails (comma-separated):
+    // Optional OAuth redirect host allowlist (comma-separated hostnames, e.g. "grok.com,claude.ai,chatgpt.com,localhost"):
+    // "OAUTH_ALLOWED_REDIRECT_HOSTS": "",
+    // Optional provider configuration:
     "GITHUB_DRAFT_REPOS": "",
+    // "CLOUDFLARE_ACCOUNT_ID": "<your-cloudflare-account-id>",
     "CLOUDFLARE_ALLOWED_ZONES": ""
   },
   "r2_buckets": [

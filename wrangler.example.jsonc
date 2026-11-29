@@ -1,0 +1,43 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "my-agent-workspace",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-29",
+  // Set workers_dev and preview_urls to false once attached to a custom domain with Cloudflare Access.
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  // Uncomment for Stage 2 (custom domain + Cloudflare Zero Trust Access for Grok/Claude/ChatGPT mobile OAuth):
+  // "routes": [
+  //   { "pattern": "workspace.example.com", "custom_domain": true }
+  // ],
+  "vars": {
+    "AUTH_MODE": "cli_only",
+    "ISSUER": "https://workspace.example.com",
+    // Stage 2 (AUTH_MODE = "access"):
+    // "ACCESS_TEAM_DOMAIN": "your-team.cloudflareaccess.com",
+    // "ACCESS_AUD": "<authorize-access-app-aud>",
+    // "APPROVE_ACCESS_AUD": "<optional-separate-approve-app-aud>",
+    // "ACCESS_ALLOWED_EMAILS": "you@example.com",
+    // Optional provider guardrails (comma-separated):
+    "GITHUB_DRAFT_REPOS": "",
+    "CLOUDFLARE_ALLOWED_ZONES": ""
+  },
+  "r2_buckets": [
+    {
+      "binding": "WORKSPACE_BUCKET",
+      "bucket_name": "my-agent-workspace"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "WORKSPACE_KV",
+      "id": "<KV_NAMESPACE_ID>"
+    }
+  ]
+}

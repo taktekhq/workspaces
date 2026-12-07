@@ -17,11 +17,10 @@
 //                       to check that each client still publishes what the server accepts
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import { webcrypto as crypto, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { startWorkerd } from "./workerd.mjs";
 
 const { values: opts } = parseArgs({
   options: {
@@ -30,23 +29,6 @@ const { values: opts } = parseArgs({
     "live-metadata": { type: "boolean", default: false },
   },
 });
-
-const cwd = process.cwd();
-const fromCwd = createRequire(path.join(cwd, "package.json"));
-const wranglerPath = fromCwd.resolve("wrangler");
-const fromWrangler = createRequire(wranglerPath);
-const wranglerMod = await import(wranglerPath);
-const readConfig = wranglerMod.unstable_readConfig || wranglerMod.default?.unstable_readConfig;
-const { Miniflare } = await import(fromWrangler.resolve("miniflare"));
-const esbuild = await import(fromWrangler.resolve("esbuild"));
-
-// Default: the deployed config (wrangler.jsonc), or the template when there is none yet.
-const configPath = path.resolve(
-  cwd,
-  opts.config || (!existsSync(path.join(cwd, "wrangler.jsonc")) && existsSync(path.join(cwd, "wrangler.example.jsonc")) ? "wrangler.example.jsonc" : "wrangler.jsonc"),
-);
-const config = readConfig({ config: configPath }, { hideWarnings: true });
-const entry = opts.entry ? path.resolve(cwd, opts.entry) : path.resolve(path.dirname(configPath), config.main);
 
 // Real clients that sign in with a client_id metadata document (CIMD), copied from what each one
 // published on 7 Dec 2026. --live-metadata checks them against the live documents instead.
@@ -94,7 +76,7 @@ const BAD_CIMD = {
 const TEAM = "e2e-team.cloudflareaccess.com";
 const AUD = "e2e-access-aud";
 const EMAIL = "owner@example.com";
-const issuer = String(config.vars?.ISSUER || "https://workspace.example.com").replace(/\/+$/, "");
+let issuer = "";
 
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
 const keyPair = await crypto.subtle.generateKey(
@@ -135,75 +117,21 @@ async function outbound(request) {
   return new Response("unexpected outbound request in oauth-e2e", { status: 599 });
 }
 
-const built = await esbuild.build({
-  entryPoints: [entry],
-  bundle: true,
-  write: false,
-  format: "esm",
-  platform: "neutral",
-  target: "es2022",
-  conditions: ["workerd", "worker", "browser"],
-  mainFields: ["browser", "module", "main"],
-  external: ["cloudflare:*", "node:*"],
-  logLevel: "silent",
+const worker = await startWorkerd({
+  config: opts.config,
+  entry: opts.entry,
+  vars: (cfg) => ({
+    AUTH_MODE: "access",
+    ISSUER: (issuer = String(cfg.vars?.ISSUER || "https://workspace.example.com").replace(/\/+$/, "")),
+    ACCESS_TEAM_DOMAIN: TEAM,
+    ACCESS_AUD: AUD,
+    ACCESS_ALLOWED_EMAILS: EMAIL,
+    OAUTH_SIGNING_KEY: randomBytes(32).toString("hex"),
+  }),
+  outbound,
 });
-
-const vars = {
-  ...(config.vars || {}),
-  AUTH_MODE: "access",
-  ISSUER: issuer,
-  ACCESS_TEAM_DOMAIN: TEAM,
-  ACCESS_AUD: AUD,
-  ACCESS_ALLOWED_EMAILS: EMAIL,
-  OAUTH_SIGNING_KEY: randomBytes(32).toString("hex"),
-};
-const names = (list) => (list || []).map((b) => b.binding);
-const script = built.outputFiles[0].text;
-const flags = config.compatibility_flags || [];
-
-// Miniflare 5 (wrangler 4.169+) takes { workers: [{ config, dev }] }; Miniflare 4 took flat options.
-// Try the new shape, fall back to the old one, so a wrangler upgrade does not silently skip this test.
-function newShape() {
-  const env = {};
-  for (const [k, v] of Object.entries(vars)) env[k] = typeof v === "string" ? { type: "text", value: v } : { type: "json", value: v };
-  for (const n of names(config.kv_namespaces)) env[n] = { type: "kv" };
-  for (const n of names(config.r2_buckets)) env[n] = { type: "r2" };
-  for (const n of names(config.d1_databases)) env[n] = { type: "d1" };
-  return {
-    workers: [
-      {
-        config: {
-          name: "oauth-e2e",
-          compatibilityDate: config.compatibility_date,
-          compatibilityFlags: flags,
-          manifest: { mainModule: "index.js", modules: { "index.js": { type: "esm", contents: script } } },
-          env,
-        },
-        dev: { outboundService: { type: "fetcher", handler: outbound } },
-      },
-    ],
-  };
-}
-function oldShape() {
-  return {
-    modules: true,
-    script,
-    compatibilityDate: config.compatibility_date,
-    compatibilityFlags: flags,
-    bindings: vars,
-    kvNamespaces: names(config.kv_namespaces),
-    r2Buckets: names(config.r2_buckets),
-    d1Databases: names(config.d1_databases),
-    outboundService: outbound,
-  };
-}
-let mf;
-try {
-  mf = new Miniflare(newShape());
-} catch (err) {
-  if (err?.code !== "ERR_VALIDATION") throw err;
-  mf = new Miniflare(oldShape());
-}
+const { mf, config, entry } = worker;
+const cwd = process.cwd();
 
 test.after(() => mf.dispose());
 

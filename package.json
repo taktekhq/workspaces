@@ -1,12 +1,13 @@
 {
   "name": "@taktekhq/workspaces",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "Self-hosted, agent-agnostic MCP workspace gateway on Cloudflare Workers (connect once, use from any AI or IDE).",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./src/core/index.ts",
-    "./providers": "./src/providers/index.ts"
+    "./providers": "./src/providers/index.ts",
+    "./testing": "./scripts/workerd.mjs"
   },
   "scripts": {
     "types": "wrangler types",

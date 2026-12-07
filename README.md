@@ -74,6 +74,8 @@ and in `wrangler.jsonc`:
 "build": { "command": "npm run --silent e2e" }
 ```
 
+For your own Worker tests, `@taktekhq/workspaces/testing` exports `startWorkerd()`: it starts any Worker in workerd with its wrangler config, lets you answer its outbound fetches, and gives you its D1 databases to set up.
+
 ## Extend It (1 File Per Provider, or Import Core)
 
 See [EXTENSIONS.md](EXTENSIONS.md) to add a new provider in 1 file (`src/providers/<app>.ts`), add Skills over MCP (`skills/<name>/SKILL.md`), or import `createWorkspaceWorker` into your own private Worker with custom memory/wiki and remote compute hooks.

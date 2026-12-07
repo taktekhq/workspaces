@@ -12,7 +12,7 @@
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test 'src/**/*.test.ts'",
-    "e2e": "node scripts/oauth-e2e.mjs --config wrangler.example.jsonc",
+    "e2e": "node --test-reporter=spec scripts/oauth-e2e.mjs",
     "setup": "node scripts/setup.mjs",
     "approve": "node scripts/approve.mjs",
     "leak-check": "bash scripts/leak-check.sh",

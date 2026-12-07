@@ -3,6 +3,10 @@
   "name": "my-agent-workspace",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-29",
+  // Every `wrangler deploy` first runs the OAuth sign-in test inside workerd with this config (see README, Testing).
+  "build": {
+    "command": "npm run --silent e2e"
+  },
   // Set workers_dev and preview_urls to false once attached to a custom domain with Cloudflare Access.
   "workers_dev": true,
   "preview_urls": false,

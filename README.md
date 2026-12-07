@@ -60,10 +60,18 @@ npm run e2e     # full OAuth sign-in, run inside workerd (the Workers runtime)
 
 Unit tests under Node are not enough for a Worker: some `fetch` options that Node accepts throw in workerd. That is how CIMD sign-in broke for every client in Dec 2026 while every Node test passed.
 
-If you import `createWorkspaceWorker` into your own Worker, run the same test against your config before each deploy:
+`wrangler.example.jsonc` runs it before every `wrangler deploy` through `build.command`, so a Worker that cannot sign clients in is never uploaded.
 
-```sh
-node node_modules/@taktekhq/workspaces/scripts/oauth-e2e.mjs --config wrangler.jsonc
+If you import `createWorkspaceWorker` into your own Worker, add the same gate. In `package.json`:
+
+```json
+"e2e": "node --test-reporter=spec node_modules/@taktekhq/workspaces/scripts/oauth-e2e.mjs --config wrangler.jsonc"
+```
+
+and in `wrangler.jsonc`:
+
+```jsonc
+"build": { "command": "npm run --silent e2e" }
 ```
 
 ## Extend It (1 File Per Provider, or Import Core)

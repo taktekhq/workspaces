@@ -8,10 +8,10 @@
 // This test signs in as those clients, end to end, in the same runtime production uses.
 //
 // Usage (from the Worker's folder):
-//   node node_modules/@taktekhq/workspaces/scripts/oauth-e2e.mjs --config wrangler.jsonc
-//   node scripts/oauth-e2e.mjs --config wrangler.example.jsonc        (inside this repo)
+//   node --test-reporter=spec node_modules/@taktekhq/workspaces/scripts/oauth-e2e.mjs --config wrangler.jsonc
+//   npm run e2e                                                     (inside this repo)
 // Options:
-//   --config <file>     wrangler config to read (default wrangler.jsonc)
+//   --config <file>     wrangler config to read (default wrangler.jsonc, else wrangler.example.jsonc)
 //   --entry <file>      Worker entry (default: "main" from the config)
 //   --live-metadata     fetch the real client metadata documents instead of the copies below,
 //                       to check that each client still publishes what the server accepts
@@ -19,12 +19,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { webcrypto as crypto, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
 const { values: opts } = parseArgs({
   options: {
-    config: { type: "string", default: "wrangler.jsonc" },
+    config: { type: "string" },
     entry: { type: "string" },
     "live-metadata": { type: "boolean", default: false },
   },
@@ -39,7 +40,11 @@ const readConfig = wranglerMod.unstable_readConfig || wranglerMod.default?.unsta
 const { Miniflare } = await import(fromWrangler.resolve("miniflare"));
 const esbuild = await import(fromWrangler.resolve("esbuild"));
 
-const configPath = path.resolve(cwd, opts.config);
+// Default: the deployed config (wrangler.jsonc), or the template when there is none yet.
+const configPath = path.resolve(
+  cwd,
+  opts.config || (!existsSync(path.join(cwd, "wrangler.jsonc")) && existsSync(path.join(cwd, "wrangler.example.jsonc")) ? "wrangler.example.jsonc" : "wrangler.jsonc"),
+);
 const config = readConfig({ config: configPath }, { hideWarnings: true });
 const entry = opts.entry ? path.resolve(cwd, opts.entry) : path.resolve(path.dirname(configPath), config.main);
 

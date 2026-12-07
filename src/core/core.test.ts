@@ -110,3 +110,18 @@ test("stripe allowlist, github traversal/NaN, and cloudflare DNS allowlist guard
     /Protected DNS name/,
   );
 });
+
+test("no fetch uses redirect: \"error\" (Cloudflare Workers rejects it at runtime; use \"manual\")", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const offenders: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (p.endsWith(".ts") && !p.endsWith(".test.ts") && /redirect\s*:\s*["'`]error["'`]/.test(readFileSync(p, "utf8"))) offenders.push(p);
+    }
+  };
+  walk(new URL("..", import.meta.url).pathname);
+  assert.deepEqual(offenders, []);
+});

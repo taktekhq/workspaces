@@ -1,4 +1,5 @@
 import { verifyAccessJwt } from "./access";
+import { fetchClientMetadata } from "./cimd";
 import { createPendingApproval, handleApprovePage, handleCliApprovalApi, writeAudit } from "./approvals";
 import {
   constantTimeEquals,
@@ -6,7 +7,6 @@ import {
   getCookie,
   isAllowedRedirectUri,
   isLocalOnlyMarkdown,
-  isSafePublicHttpsUrl,
   randomToken,
   sanitizeWorkspacePath,
   scrubSecrets,
@@ -436,46 +436,28 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
     },
   };
 
-  async function resolveClient(env: WorkspaceEnv, clientId: string): Promise<{ name: string; redirect_uris: string[] } | null> {
+  async function resolveClient(
+    env: WorkspaceEnv,
+    clientId: string,
+  ): Promise<{ ok: true; name: string; redirect_uris: string[] } | { ok: false; reason: string }> {
     const stateless = await verifyStatelessClientId(clientId, getSigningSecret(env));
-    if (stateless) return { name: stateless.n.slice(0, 80), redirect_uris: stateless.r };
-    if (isSafePublicHttpsUrl(clientId)) {
-      try {
-        const u = new URL(clientId);
-        const r = await fetch(u.toString(), {
-          redirect: "error",
-          signal: AbortSignal.timeout(3000),
-          headers: { Accept: "application/json", "User-Agent": `${serverName}/${serverVersion}` },
-        });
-        if (r.ok) {
-          const rawText = await r.text();
-          if (rawText.length <= 16384) {
-            const doc = JSON.parse(rawText) as { client_id?: string; client_name?: string; redirect_uris?: unknown };
-            if (doc.client_id === clientId && Array.isArray(doc.redirect_uris)) {
-              const uris = doc.redirect_uris
-                .filter((x): x is string => typeof x === "string" && isAllowedRedirectUri(x, env.OAUTH_ALLOWED_REDIRECT_HOSTS))
-                .slice(0, 10);
-              if (uris.length > 0) {
-                return {
-                  name: (typeof doc.client_name === "string" ? doc.client_name : u.hostname).slice(0, 80),
-                  redirect_uris: uris,
-                };
-              }
-            }
-          }
-        } else {
-          console.warn("CIMD fetch non-OK", r.status, clientId);
-        }
-      } catch (err) {
-        console.warn("CIMD fetch error", clientId, err instanceof Error ? err.message : String(err));
-      }
-      const known = WELL_KNOWN_CIMD[clientId];
-      if (known) {
-        const uris = known.redirect_uris.filter((x) => isAllowedRedirectUri(x, env.OAUTH_ALLOWED_REDIRECT_HOSTS));
-        if (uris.length > 0) return { name: known.name, redirect_uris: uris };
+    if (stateless) return { ok: true, name: stateless.n.slice(0, 80), redirect_uris: stateless.r };
+    const fetched = await fetchClientMetadata(clientId, {
+      allowedRedirectHosts: env.OAUTH_ALLOWED_REDIRECT_HOSTS,
+      userAgent: `${serverName}/${serverVersion}`,
+    });
+    if (fetched.ok) return fetched;
+    // Logged as an error, never swallowed: a failing CIMD fetch locks clients out.
+    console.error("CIMD client metadata failed", clientId, fetched.reason);
+    const known = WELL_KNOWN_CIMD[clientId];
+    if (known) {
+      const uris = known.redirect_uris.filter((x) => isAllowedRedirectUri(x, env.OAUTH_ALLOWED_REDIRECT_HOSTS));
+      if (uris.length > 0) {
+        console.error("CIMD using the built-in copy for", clientId);
+        return { ok: true, name: known.name, redirect_uris: uris };
       }
     }
-    return null;
+    return fetched;
   }
 
   return {
@@ -622,8 +604,17 @@ export function createWorkspaceWorker(config: WorkspaceConfig): ExportedHandler<
             return new Response("Invalid OAuth 2.1 PKCE (S256) request.", { status: 400 });
           }
           const client = await resolveClient(env, clientId);
-          if (!client || !client.redirect_uris.includes(redirectUri)) {
-            return new Response("Unknown client_id or mismatched redirect_uri.", { status: 400 });
+          if (!client.ok) {
+            return new Response(`Unknown client_id: ${client.reason}.`, {
+              status: 400,
+              headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+            });
+          }
+          if (!client.redirect_uris.includes(redirectUri)) {
+            return new Response(
+              `This redirect_uri is not one the client registered or published: ${redirectUri.slice(0, 300)}`,
+              { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } },
+            );
           }
           const csrf = randomToken(24);
           await env.WORKSPACE_BUCKET.put(

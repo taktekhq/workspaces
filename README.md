@@ -43,6 +43,29 @@ To connect mobile/web apps (Grok iOS, Claude, ChatGPT) and approve Tier-3 action
 2. In Cloudflare Zero Trust Access, protect ONLY `/authorize` and `/approve/*` behind your email (keep `/mcp`, `/token`, `/register`, and `/.well-known/*` open for MCP clients).
 3. Set `AUTH_MODE = "access"`, `ISSUER` (your custom domain URL), `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `APPROVE_ACCESS_AUD`, and `ACCESS_ALLOWED_EMAILS` in `wrangler.jsonc`, then run `npm run deploy`.
 
+### How clients sign in
+
+- **Client ID Metadata Documents (CIMD):** Antigravity and Claude use an https URL as their `client_id`. The Worker downloads that document, checks that its `client_id` matches the URL, and only accepts the `redirect_uris` it lists. Redirects are refused. If a client is turned away, the `/authorize` page says why (for example `the client metadata URL answered HTTP 404`) and the Worker logs it as an error.
+- **Dynamic Client Registration (RFC 7591):** clients that call `/register` get a signed, stateless `client_id`.
+
+## Testing
+
+```sh
+npm run typecheck
+npm test        # unit tests (Node)
+npm run e2e     # full OAuth sign-in, run inside workerd (the Workers runtime)
+```
+
+`npm run e2e` runs the Worker in workerd with your config's `compatibility_date` and `compatibility_flags`, then signs in as each known CIMD client (Antigravity, Claude) and as a registered client: consent page, approval, `/token`, refresh, and MCP `initialize` and `tools/list`. Outbound requests are answered with local copies, so it needs no network and no Cloudflare account. Add `--live-metadata` to check the clients' real, published metadata documents instead.
+
+Unit tests under Node are not enough for a Worker: some `fetch` options that Node accepts throw in workerd. That is how CIMD sign-in broke for every client in Dec 2026 while every Node test passed.
+
+If you import `createWorkspaceWorker` into your own Worker, run the same test against your config before each deploy:
+
+```sh
+node node_modules/@taktekhq/workspaces/scripts/oauth-e2e.mjs --config wrangler.jsonc
+```
+
 ## Extend It (1 File Per Provider, or Import Core)
 
 See [EXTENSIONS.md](EXTENSIONS.md) to add a new provider in 1 file (`src/providers/<app>.ts`), add Skills over MCP (`skills/<name>/SKILL.md`), or import `createWorkspaceWorker` into your own private Worker with custom memory/wiki and remote compute hooks.
